@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This file provides guidance to WARP (warp.dev) when working with code in this repository.
+Guidance for AI coding agents working in this repository.
 
 ## Project purpose
 Personal budgeting app (YNAB-style envelope budgeting). Users create budget accounts, categorize transactions, assign money to categories per month, and optionally import transactions via Plaid or CSV. Deployed to Vercel with a Neon PostgreSQL backend.
