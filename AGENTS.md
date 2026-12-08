@@ -12,6 +12,7 @@ Personal budgeting app (YNAB-style envelope budgeting). Users create budget acco
 - **Plaid SDK** — bank connection, transaction sync via cursor-based API
 - **Tailwind CSS v4** (PostCSS plugin, no `tailwind.config.js`)
 - **Zod v4** for validation
+- **Anthropic API** — AI Budget Coach; called via `fetch` in `src/lib/ai/provider.ts`
 
 ## Commands
 ```bash
@@ -24,6 +25,7 @@ npm run db:studio    # open Drizzle Studio GUI (reads .env.local)
 npm run db:seed              # seed initial user from .env.local SEED_USER_* vars
 npm test                     # run Vitest unit tests
 npm run test:watch           # Vitest watch mode
+npm run test:coverage        # Vitest coverage report
 npm run test:offboarding     # Plaid /item/remove integration test (sandbox only)
 ```
 
@@ -35,17 +37,21 @@ Copy `.env.local.example` to `.env.local` and fill in:
 - `AUTH_SECRET` — NextAuth secret (generate: `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`)
 - `NEXTAUTH_URL` — e.g. `http://localhost:3000`
 - `PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ENV` — only needed if using Plaid; set `PLAID_ENV=production` for production
-- `PLAID_SANDBOX_SECRET` — sandbox-only secret; used by `test:offboarding` script only
+- `PLAID_SANDBOX_SECRET` — sandbox-only secret; used only by the sandbox scripts in `scripts/`
 - `PLAID_WEBHOOK_URL` — public URL for Plaid webhooks, e.g. `https://yourdomain.com/api/plaid/webhook`
 - `PLAID_REDIRECT_URI` — OAuth redirect URI registered in Plaid dashboard
 - `ENCRYPTION_KEY` — 64 hex chars (32 bytes) for AES-256-GCM encryption of Plaid tokens **and** MFA secrets
 - `NEXT_PUBLIC_PRIVACY_URL` — optional; shown in the pre-Link consent modal
+- `ANTHROPIC_API_KEY` — enables the LLM-backed AI Coach panels; `ANTHROPIC_MODEL` optionally overrides the model
+- `CAVE_GATEWAY_URL` — optional; routes AI calls through a metering gateway (see README.md "AI Budget Coach")
 
 ## Code structure
-- `src/app/(app)/` — protected app pages: `budget/`, `accounts/`, `settings/security/`
-- `src/app/api/` — API route handlers: `auth/`, `plaid/`, `transactions/`, `accounts/`
+- `src/app/(app)/` — protected app pages: `budget/`, `accounts/`, `transactions/` (cross-account list), `settings/security/`, `settings/categories/`, `oauth-callback/`
+- `src/app/api/` — API route handlers: `auth/`, `plaid/`, `transactions/`, `accounts/`, `ai/`, `user/delete/`
+  - `ai/` — `chat/`, `insights/monthly/`, `debt-plan/` (LLM-backed) and `forecast/` (pure math — keep it free of LLM calls). Every AI route wraps its body in `try/catch` and reports through `appLog()`. Detail: README.md "AI Budget Coach", PLAN.md Phase 5
+  - `plaid/` — beyond the routes described under Critical patterns: `sync/`, `refresh/`, `enrich/`, `repair/`, `cleanup-orphans/`, `clear-account-transactions/`, `create-accounts/`, `investments/sync/`, `liabilities/sync/` (see PLAN.md Phase 5)
 - `src/components/` — React client components (modals, tables, forms)
-- `src/lib/` — pure server-side utilities
+- `src/lib/` — utilities (server-side unless noted)
   - `actions.ts` — all Next.js Server Actions (mutations)
   - `budget.ts` — pure budget math engine + display helpers
   - `plaid.ts` — Plaid client singleton; validates required env vars on non-sandbox startup
@@ -53,8 +59,14 @@ Copy `.env.local.example` to `.env.local` and fill in:
   - `plaid-item.ts` — `removeItem()` utility: calls `/item/remove`, swallows already-removed errors
   - `plaid-logger.ts` — structured backend logging; every Plaid API call logs `request_id` for support
   - `plaid-analytics.ts` — frontend Link conversion logging via `onEvent`/`onExit` callbacks
+  - `plaid-webhook-verify.ts` — `verifyPlaidWebhook()`; called by the webhook route before it acts on a payload
+  - `plaidCategories.ts` — `getPlaidCategoryHints()`: maps Plaid personal-finance categories to category-name hints
   - `crypto.ts` — AES-256-GCM encrypt/decrypt for Plaid tokens and MFA secrets
   - `payee.ts` — `normalizePayee()` rule keys for auto-categorization; `displayPayee()` display-only title-casing of ALL-CAPS payees (use it wherever a payee is shown; never store its output)
+  - `logger.ts` — `appLog()`: app-wide logger; `warn`/`error` entries persist to the `app_logs` table (inspect via `npm run db:studio`)
+  - `admin-mode.ts` — client hook `useAdminMode()` (`localStorage` key `budget_admin_mode`); gates destructive Plaid maintenance actions in the UI (see README.md "Admin mode")
+  - `safe-redirect.ts` — `safeCallbackUrl()`: sanitizes post-login callback URLs
+  - `ai/` — AI Coach internals: `provider.ts` (`generateText()`), `context.ts` (`buildMonthlyContext()`), `prompts.ts`, `guards.ts`, `types.ts`
 - `src/components/`
   - `PlaidLink.tsx` — initial bank connection; shows `PlaidConsentModal` before opening Link
   - `PlaidRelink.tsx` — update mode re-authentication for `ITEM_LOGIN_REQUIRED` / expired connections
@@ -62,8 +74,12 @@ Copy `.env.local.example` to `.env.local` and fill in:
   - `PlaidConsentModal.tsx` — pre-Link consent/notice UI shown before any initial connection
   - `RelinkBanner.tsx` — global amber banner shown when any account has `requiresRelink=true`
   - `NewAccountsBanner.tsx` — global cyan banner shown when any account has `newAccountsAvailable=true`
+  - `BudgetCoachSection.tsx` — AI Coach container on the budget page; hosts `SpendingForecastCard.tsx`, `BudgetInsightsCard.tsx`, `AIAssistantPanel.tsx`. `DebtPaydownCard.tsx` (debt plan) renders on the account detail page instead
+  - `TransactionsList.tsx` — renders the cross-account `transactions/` page
+  - `CategoryManager.tsx` — renders the `settings/categories/` page
 - `scripts/` — standalone scripts (not Next.js)
   - `test-offboarding.ts` — integration test for `/item/remove` flow against Plaid sandbox
+  - `fire-webhook.ts`, `test-plaid-sandbox.ts` — manual sandbox helpers (fire sandbox webhooks, exercise enrich)
 - `src/components/AccountsNav.tsx` — client component for sortable sidebar account list (DnD per section)
 - `src/db/` — Drizzle schema (`schema.ts`), lazy DB singleton (`index.ts`), seed script
 - `src/proxy.ts` — Next.js middleware (note: non-standard filename; routes defined in its `config.matcher`)
@@ -126,7 +142,8 @@ In the budget page calculation:
 `transactions.isTransfer = true` marks inter-account transfers (e.g. checking → checking). These are **completely excluded** from all budget calculations — no RTA contribution, no activity. The budget page does `if (txn.isTransfer) continue` at the top of the transaction loop.
 - `toggleTransfer` server action flips the flag and clears the category
 - UI: hover any transaction row to see the ↔ toggle button
-- Plaid sync auto-detects common transfer payees (`Online Transfer`, `ACH Transfer`, `Wire Transfer`, etc.) and sets `isTransfer=true` on import
+- Plaid sync auto-detects common transfer payees (`Online Transfer`, `ACH Transfer`, `Wire Transfer`, etc. — `TRANSFER_RE` in `src/lib/plaid-sync.ts`) and sets `isTransfer=true` on import
+- CC bill payments must **not** be flagged as transfers: they have to reach the CC Payment category. Do not add bill-pay/autopay patterns to `TRANSFER_RE`; `revertIncorrectTransfers()` in `actions.ts` un-flags imported transfers that no longer match it
 
 ### CC payment double-counting prevention
 When a CC payment is made (checking → CC account), Plaid imports both sides:
@@ -169,16 +186,18 @@ Frontend Link events (`OPEN`, `HANDOFF`, `EXIT`, `SELECT_INSTITUTION`, etc.) are
 When a user connects a bank, the `institutionId` from `onSuccess` metadata is sent to `/api/plaid/exchange-token`. After exchange, if the user already has a connection with the same `plaidInstitutionId` but a **different** `item_id`, it's a duplicate: the new token is immediately removed and a 409 is returned. Same `item_id` = re-linking the same Item intentionally (allowed). The `plaidInstitutionId` is stored on every connection row.
 
 ### Plaid multi-product configuration
-The link token uses:
+The initial link token (`src/app/api/plaid/link-token/route.ts`, the one that creates a new Item) uses:
 - `products: [Transactions]` — required; restricts to institutions supporting Transactions
 - `additional_consented_products: [Investments, Liabilities]` — user consents during Link but billing is deferred until the endpoints are first called; avoids charges for users who never trigger investment/liability syncs
 
-Do **not** move Investments or Liabilities to `optional_products` — that bills on Item creation even if the user only has a checking account.
+Do **not** move Investments or Liabilities to `optional_products` on the initial link token — that bills on Item creation even if the user only has a checking account.
+
+Intended exception: the update-mode token (`src/app/api/plaid/update-link-token/route.ts`) passes `optional_products: [Investments, Liabilities]`. It is created with the `access_token` of an existing Item and creates no new Item; it lets users grant consent for those products on connections linked before they were enabled. Do not "fix" it to match the initial token, and do not copy it into `link-token/route.ts`.
 
 ### Plaid security
 - Access tokens: encrypted with AES-256-GCM immediately on receipt; plaintext never stored
 - MFA secrets: also encrypted with AES-256-GCM; `resolveMfaSecret()` in `auth.ts` and the disable route handles backward-compat with any pre-existing plaintext secrets
-- No `/sandbox/` endpoints are called in the app itself; they only appear in `scripts/test-offboarding.ts`
+- No `/sandbox/` endpoints are called in the app itself; they only appear in the standalone scripts under `scripts/`
 - Production env validation in `plaid.ts` throws at startup if `PLAID_CLIENT_ID`, `PLAID_SECRET`, or `ENCRYPTION_KEY` are missing when `PLAID_ENV != sandbox`
 
 ### Git workflow
